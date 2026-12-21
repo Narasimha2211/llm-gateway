@@ -1,0 +1,46 @@
+.DEFAULT_GOAL := help
+UV ?= uv
+
+.PHONY: help install lint fmt test test-unit test-lua test-integration migrate migrate-sql revision up down
+
+help:  ## Show targets
+	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-18s %s\n", $$1, $$2}'
+
+install:  ## Create .venv and install all deps (incl. dev)
+	$(UV) sync
+
+lint:  ## Ruff + mypy
+	$(UV) run ruff check src tests migrations
+	$(UV) run ruff format --check src tests migrations
+	$(UV) run mypy
+
+fmt:  ## Auto-format
+	$(UV) run ruff check --fix src tests migrations
+	$(UV) run ruff format src tests migrations
+
+test-unit:  ## Pure unit tests (no Docker, no network)
+	$(UV) run pytest -m "not integration"
+
+test-lua:  ## Lua scripts against real Redis (REDIS_URL or testcontainers)
+	$(UV) run pytest -m lua
+
+test-integration:  ## All tests needing real services
+	$(UV) run pytest -m integration
+
+test:  ## Everything
+	$(UV) run pytest
+
+migrate:  ## Apply DB migrations (DATABASE_URL / GW_DATABASE_URL)
+	$(UV) run alembic upgrade head
+
+migrate-sql:  ## Render migration SQL without a DB (offline mode)
+	$(UV) run alembic upgrade head --sql
+
+revision:  ## New migration: make revision m="message"
+	$(UV) run alembic revision -m "$(m)"
+
+up:  ## Start the stack (Phase 5)
+	docker compose up -d --build
+
+down:  ## Stop the stack
+	docker compose down

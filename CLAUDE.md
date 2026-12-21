@@ -1,0 +1,39 @@
+# LLM Gateway — working rules
+
+OpenAI-compatible gateway (`/v1/chat/completions`) with per-team auth, Redis-atomic rate limits/budgets,
+provider failover (OpenAI → Anthropic → Ollama) behind Redis-backed circuit breakers.
+Python 3.12+, FastAPI, src layout (`src/gateway`). Design doc: README.md (architecture + edge cases).
+
+## Architecture rules (do not break)
+- **No floats for money.** Python uses `Decimal`; Redis stores integer **micro-USD** (`INCRBY`); Postgres uses `NUMERIC`.
+  Convert at the boundary only. Never `float(cost)`.
+- **All rate-limit / budget / breaker state changes happen inside Lua scripts** (`src/gateway/limits/lua/`).
+  No read-modify-write from Python. Scripts read time via `redis.call('TIME')` (server clock), never client time.
+- **Every key a script touches for a team carries the `{team_id}` hash tag** (cluster-safe, same slot).
+  Build keys only through `gateway.redis_keys` — never hand-format key strings elsewhere.
+- **Scripts run via EVALSHA**, with transparent reload on `NOSCRIPT` (`gateway.redis_client.LuaScript`).
+- **Circuit breaker state lives in Redis** (`gw:cb:{provider}`), shared by all replicas. Only provider-health
+  failures (5xx, 429, timeouts, connection errors) count; client 4xx never trips it.
+- **Async I/O only on the request path:** `httpx.AsyncClient`, `redis.asyncio`, SQLAlchemy async/asyncpg.
+  No `requests`, no sync DB calls, no `time.sleep`.
+- **Audit logging never blocks a request:** enqueue to a bounded `asyncio.Queue`; a background writer batches inserts.
+  On overflow, drop + increment a metric.
+- Retries: exponential backoff with full jitter, deadline-bounded; never retry client 4xx.
+- Secrets: API keys stored as SHA-256 hashes only; compare secrets with `hmac.compare_digest`; never log raw keys.
+- Prometheus labels must be bounded (provider, model alias, team). Never request_id/api key/user.
+
+## Commands
+- `make install` — `uv sync` (creates `.venv`)
+- `make test-unit` — pure unit tests, no Docker (fakeredis + real Lua via lupa)
+- `make test-lua` — Lua scripts against real Redis (`REDIS_URL` if set, else testcontainers)
+- `make test` — everything; `make lint` — ruff + mypy
+- `make migrate` — `alembic upgrade head`
+
+## Test markers
+- unmarked = pure unit, must pass with no Docker / network (Lua runs on fakeredis, which embeds Lua 5.1 like Redis).
+- `integration` = needs real services (Redis/Postgres). Real-Redis Lua tests are `integration` + `lua`
+  (the `[real]` variant of each parametrized Lua test).
+- Real services come from `TEST_REDIS_URL` / `TEST_DATABASE_URL` (throwaway only: flushed / migrated
+  up and down), else testcontainers; skipped with a reason if neither is available.
+- Scripts use the server clock, so tests simulate elapsed time by moving stored timestamps back
+  (`LuaHarness.age`). Never add a client-clock override to production scripts.
