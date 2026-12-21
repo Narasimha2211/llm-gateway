@@ -1,0 +1,49 @@
+{
+  "label": "direct-c10",
+  "concurrency": 10,
+  "procs": 5,
+  "duration_s": 15.02,
+  "requests": 5150,
+  "rps": 342.8,
+  "success_rps": 342.8,
+  "status": {
+    "200": 5150
+  },
+  "errors": {},
+  "latency_all_ok": {
+    "n": 5150,
+    "p50_ms": 29.29016697453335,
+    "p95_ms": 32.943207945209,
+    "p99_ms": 35.60104203643277,
+    "mean_ms": 29.132293053751233,
+    "max_ms": 43.08966698590666
+  },
+  "latency_json": {
+    "n": 5150,
+    "p50_ms": 29.29016697453335,
+    "p95_ms": 32.943207945209,
+    "p99_ms": 35.60104203643277,
+    "mean_ms": 29.132293053751233,
+    "max_ms": 43.08966698590666
+  },
+  "latency_stream_total": {
+    "n": 0,
+    "p50_ms": NaN,
+    "p95_ms": NaN,
+    "p99_ms": NaN,
+    "mean_ms": NaN,
+    "max_ms": NaN
+  },
+  "ttft_stream": {
+    "n": 0,
+    "p50_ms": NaN,
+    "p95_ms": NaN,
+    "p99_ms": NaN
+  },
+  "served_by": {
+    "null": 5150
+  },
+  "fallbacks": {
+    "0": 5150
+  }
+}

@@ -88,6 +88,7 @@ def test_configure_logging_keeps_disabled_access_log_off(monkeypatch: pytest.Mon
         configure_logging("INFO")
         assert access.propagate is False  # stays off
         assert error.handlers == [] and error.propagate is True  # rerouted through our JSON handler
+        assert logging.getLogger("httpx").getEffectiveLevel() >= logging.WARNING
     finally:
         root.handlers, root.level = saved[0], saved[1]
         access.handlers, access.propagate, error.handlers, error.propagate = (

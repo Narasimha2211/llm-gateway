@@ -31,6 +31,7 @@ import httpx
 
 from gateway.providers.base import (
     ChunkFactory,
+    ClientPool,
     Provider,
     ProviderTimeouts,
     dumps_compact,
@@ -93,7 +94,7 @@ class AnthropicProvider(Provider):
 
     def __init__(
         self,
-        client: httpx.AsyncClient,
+        client: ClientPool,
         timeouts: ProviderTimeouts,
         *,
         api_key: str,

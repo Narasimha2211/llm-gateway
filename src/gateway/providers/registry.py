@@ -15,7 +15,8 @@ from gateway.settings import Settings
 
 log = logging.getLogger(__name__)
 
-POOL_LIMITS = httpx.Limits(max_connections=200, max_keepalive_connections=50, keepalive_expiry=30)
+# Per shard. Each provider gets ``settings.upstream_pool_shards`` clients used round-robin.
+POOL_LIMITS = httpx.Limits(max_connections=100, max_keepalive_connections=32, keepalive_expiry=30)
 
 
 class ProviderRegistry:
@@ -53,10 +54,13 @@ def build_registry(
     providers: dict[str, Provider] = {}
     clients: list[httpx.AsyncClient] = []
 
-    def client(base_url: str) -> httpx.AsyncClient:
-        c = httpx.AsyncClient(base_url=base_url, limits=POOL_LIMITS, transport=transport)
-        clients.append(c)
-        return c
+    def client(base_url: str) -> list[httpx.AsyncClient]:
+        shard = [
+            httpx.AsyncClient(base_url=base_url, limits=POOL_LIMITS, transport=transport)
+            for _ in range(settings.upstream_pool_shards)
+        ]
+        clients.extend(shard)
+        return shard
 
     if key := settings.openai_api_key.get_secret_value():
         providers["openai"] = OpenAIProvider(client(settings.openai_base_url), base, api_key=key)

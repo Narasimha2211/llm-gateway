@@ -13,7 +13,7 @@ from typing import Any, ClassVar
 
 import httpx
 
-from gateway.providers.base import Provider, ProviderTimeouts
+from gateway.providers.base import ClientPool, Provider, ProviderTimeouts
 from gateway.providers.errors import ProviderResponseError, classify_stream_error
 from gateway.providers.streaming import iter_sse, load_json_object
 from gateway.schemas.openai import ChatCompletion, ChatCompletionChunk, ChatCompletionRequest
@@ -22,7 +22,7 @@ from gateway.schemas.openai import ChatCompletion, ChatCompletionChunk, ChatComp
 class OpenAIProvider(Provider):
     name: ClassVar[str] = "openai"
 
-    def __init__(self, client: httpx.AsyncClient, timeouts: ProviderTimeouts, *, api_key: str) -> None:
+    def __init__(self, client: ClientPool, timeouts: ProviderTimeouts, *, api_key: str) -> None:
         super().__init__(client, timeouts)
         self._api_key = api_key
 

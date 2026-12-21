@@ -36,6 +36,8 @@ Python 3.12+, FastAPI, src layout (`src/gateway`). Design doc: README.md (archit
   retries can't double-count spend.
 - Tracing: FastAPI's built-in telemetry owns the HTTP SERVER span; enrich it, don't create a second one.
   Money in span attributes and logs is a string; the Prometheus cost counter is the only float.
+- Upstream HTTP uses `GW_UPSTREAM_POOL_SHARDS` pooled httpx clients per provider, round-robin: a single
+  httpx pool contends badly past a few dozen concurrent requests. Don't collapse it back to one client.
 - Dashboards/alerts may only query metrics the gateway exports (`tests/unit/observability/test_dashboards.py`).
 
 ## Commands
@@ -51,5 +53,7 @@ Python 3.12+, FastAPI, src layout (`src/gateway`). Design doc: README.md (archit
   (the `[real]` variant of each parametrized Lua test).
 - Real services come from `TEST_REDIS_URL` / `TEST_DATABASE_URL` (throwaway only: flushed / migrated
   up and down), else testcontainers; skipped with a reason if neither is available.
+- `tests/integration/test_e2e.py` runs the production wiring (`build_state(settings, transport=...)`) with
+  fake upstreams speaking real wire formats (`tests/integration/upstream.py`).
 - Scripts use the server clock, so tests simulate elapsed time by moving stored timestamps back
   (`LuaHarness.age`). Never add a client-clock override to production scripts.

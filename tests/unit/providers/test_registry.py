@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import httpx
 from pydantic import SecretStr
 
 from gateway.providers.registry import build_registry
@@ -43,3 +44,19 @@ async def test_ollama_disabled_with_empty_url() -> None:
         assert "ollama" not in reg
     finally:
         await reg.aclose()
+
+
+async def test_each_provider_gets_sharded_clients_used_round_robin() -> None:
+    from gateway.providers.base import Provider
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(500)
+
+    settings = Settings(_env_file=None, openai_api_key=SecretStr("k"), upstream_pool_shards=3)  # type: ignore[call-arg]
+    registry = build_registry(settings, transport=httpx.MockTransport(handler))
+    provider = registry.get("openai")
+    assert isinstance(provider, Provider)
+    picks = [provider._pick() for _ in range(6)]
+    assert len({id(c) for c in picks}) == 3
+    assert picks[:3] == picks[3:]  # strict rotation
+    await registry.aclose()

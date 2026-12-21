@@ -50,6 +50,9 @@ class Settings(BaseSettings):
     anthropic_version: str = "2023-06-01"
     ollama_base_url: str = "http://localhost:11434"
 
+    # Upstream HTTP: pooled httpx clients per provider, used round-robin (see providers/base.py).
+    upstream_pool_shards: int = Field(default=8, ge=1, le=64)
+
     # --- timeouts (seconds) ---
     connect_timeout_s: float = Field(default=5.0, gt=0)
     ttft_timeout_s: float = Field(default=30.0, gt=0)

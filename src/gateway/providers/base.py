@@ -16,10 +16,11 @@ from __future__ import annotations
 
 import abc
 import asyncio
+import itertools
 import json
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from dataclasses import dataclass
 from typing import Any, ClassVar, Protocol
 
@@ -119,12 +120,25 @@ class ChatProvider(Protocol):
     def stream(self, req: ChatCompletionRequest, model: str) -> AsyncIterator[ChatCompletionChunk]: ...
 
 
+ClientPool = httpx.AsyncClient | Sequence[httpx.AsyncClient]
+
+
 class Provider(abc.ABC):
+    """``client`` may be several pooled clients used round-robin. One httpx connection pool degrades
+    sharply past a few dozen concurrent requests in one event loop (lock contention inside httpcore);
+    spreading the same connections over a few pools keeps latency flat. See README benchmarks."""
+
     name: ClassVar[str]
 
-    def __init__(self, client: httpx.AsyncClient, timeouts: ProviderTimeouts) -> None:
-        self._client = client
+    def __init__(self, client: ClientPool, timeouts: ProviderTimeouts) -> None:
+        self._clients = [client] if isinstance(client, httpx.AsyncClient) else list(client)
+        if not self._clients:
+            raise ValueError("at least one client is required")
+        self._next = itertools.cycle(self._clients)
         self.timeouts = timeouts
+
+    def _pick(self) -> httpx.AsyncClient:
+        return next(self._next)
 
     # ---------------------------------------------------------------- translation hooks (subclasses)
     @property
@@ -151,7 +165,7 @@ class Provider(abc.ABC):
     async def complete(self, req: ChatCompletionRequest, model: str) -> ChatCompletion:
         payload = self._prepare(req, model, stream=False)
         try:
-            resp = await self._client.post(
+            resp = await self._pick().post(
                 self.endpoint, json=payload, headers=self.headers(), timeout=self.timeouts.non_stream()
             )
         except httpx.TransportError as exc:
@@ -175,10 +189,11 @@ class Provider(abc.ABC):
 
     async def stream(self, req: ChatCompletionRequest, model: str) -> AsyncIterator[ChatCompletionChunk]:
         payload = self._prepare(req, model, stream=True)
-        request = self._client.build_request(
+        client = self._pick()
+        request = client.build_request(
             "POST", self.endpoint, json=payload, headers=self.headers(), timeout=self.timeouts.stream()
         )
-        resp = await self._open_stream(request)
+        resp = await self._open_stream(client, request)
         try:
             if resp.status_code >= 400:
                 body = await resp.aread()
@@ -207,11 +222,11 @@ class Provider(abc.ABC):
             raise UnsupportedRequestError(self.name, f"unsupported features: {', '.join(unsupported)}")
         return self.build_payload(req, model, stream=stream)
 
-    async def _open_stream(self, request: httpx.Request) -> httpx.Response:
+    async def _open_stream(self, client: httpx.AsyncClient, request: httpx.Request) -> httpx.Response:
         """Send and wait for response headers, bounded by the TTFT budget."""
         try:
             async with asyncio.timeout(self.timeouts.ttft_s):
-                return await self._client.send(request, stream=True)
+                return await client.send(request, stream=True)
         except TimeoutError as exc:
             raise ProviderTimeoutError(
                 self.name, f"no response headers within {self.timeouts.ttft_s:g}s"

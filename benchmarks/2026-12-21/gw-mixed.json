@@ -1,0 +1,61 @@
+{
+  "label": "gw-mixed",
+  "concurrency": 50,
+  "procs": 5,
+  "duration_s": 30.15,
+  "requests": 14575,
+  "rps": 483.4,
+  "success_rps": 483.4,
+  "status": {
+    "200": 14575
+  },
+  "errors": {},
+  "latency_all_ok": {
+    "n": 14575,
+    "p50_ms": 60.22254197159782,
+    "p95_ms": 222.36979205626994,
+    "p99_ms": 246.00516603095457,
+    "mean_ms": 103.02937478852246,
+    "max_ms": 323.7278750166297
+  },
+  "latency_json": {
+    "n": 10240,
+    "p50_ms": 56.31104198982939,
+    "p95_ms": 68.99979105219245,
+    "p99_ms": 88.98875000886619,
+    "mean_ms": 57.74126354756959,
+    "max_ms": 114.12929196376354
+  },
+  "latency_stream_total": {
+    "n": 4335,
+    "p50_ms": 208.82858301047236,
+    "p95_ms": 237.18620801810175,
+    "p99_ms": 261.20720797916874,
+    "mean_ms": 210.00751991132694,
+    "max_ms": 323.7278750166297
+  },
+  "ttft_stream": {
+    "n": 4335,
+    "p50_ms": 65.74020895641297,
+    "p95_ms": 79.03262501349673,
+    "p99_ms": 102.19387500546873
+  },
+  "served_by": {
+    "openai": 14575
+  },
+  "fallbacks": {
+    "0": 14575
+  },
+  "reconciliation": {
+    "audit_rows": 14595,
+    "audit_rows_expected": 14595,
+    "billed_requests": 14595,
+    "rollup_request_count": 14595,
+    "postgres_sum_usd": "3.79470000",
+    "postgres_rollup_usd": "3.79470000",
+    "redis_day_micro": 3794700,
+    "expected_redis_micro": 3794700,
+    "open_reservations": 0,
+    "exact": true
+  }
+}

@@ -10,13 +10,13 @@ install:  ## Create .venv and install all deps (incl. dev)
 	$(UV) sync
 
 lint:  ## Ruff + mypy
-	$(UV) run ruff check src tests migrations
-	$(UV) run ruff format --check src tests migrations
+	$(UV) run ruff check src tests migrations scripts
+	$(UV) run ruff format --check src tests migrations scripts
 	$(UV) run mypy
 
 fmt:  ## Auto-format
-	$(UV) run ruff check --fix src tests migrations
-	$(UV) run ruff format src tests migrations
+	$(UV) run ruff check --fix src tests migrations scripts
+	$(UV) run ruff format src tests migrations scripts
 
 test-unit:  ## Pure unit tests (no Docker, no network)
 	$(UV) run pytest -m "not integration"

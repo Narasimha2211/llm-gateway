@@ -16,6 +16,7 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, Field, field_validator
 from sqlalchemy import func, select
+from sqlalchemy.dialects.postgresql import distinct_on
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from gateway.db.models import ModelPricing
@@ -118,7 +119,7 @@ class PricingTable:
             select(ModelPricing)
             .where(ModelPricing.effective_from <= func.now())
             .order_by(ModelPricing.provider, ModelPricing.model, ModelPricing.effective_from.desc())
-            .distinct(ModelPricing.provider, ModelPricing.model)
+            .ext(distinct_on(ModelPricing.provider, ModelPricing.model))
         )
         rows = (await session.execute(stmt)).scalars().all()
         return cls(

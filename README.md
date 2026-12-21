@@ -68,7 +68,7 @@ flowchart LR
 
 Full design notes are in [`CLAUDE.md`](CLAUDE.md), which lists the invariants, and in the module docstrings.
 
-## Quick start
+## Quick start (Docker)
 
 ```bash
 cp .env.example .env            # set GW_ADMIN_TOKEN, GW_OPENAI_API_KEY, GW_ANTHROPIC_API_KEY
@@ -88,6 +88,28 @@ The response headers show what happened: `x-gateway-provider`, `x-gateway-model`
 - **Traces:** `docker compose --profile tracing up -d`, set
   `GW_OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318`, then open http://localhost:16686.
 
+### How to run and verify with Docker
+
+The images are pinned: `postgres:17-alpine`, `redis:8-alpine`, `prom/prometheus:v3.5.0`,
+`grafana/grafana:12.1.0`, `jaegertracing/jaeger:2.9.0`, and `ghcr.io/astral-sh/uv:0.11.3` for the
+build stage. Ollama tracks `latest`. The test suite checks that the compose file, the provisioning
+and the dashboard parse, and that the dashboard only queries metrics the gateway exports. The stack
+itself was not started in this environment, so verify it once on your machine:
+
+```bash
+docker compose config --quiet && docker compose pull       # tags resolve, file is valid
+docker compose up -d --build && docker compose ps          # migrate exits 0; others healthy/running
+curl -s localhost:8000/readyz                              # {"status":"ready", ...}
+docker compose run --rm gateway python scripts/seed.py     # prints an API key
+curl -s localhost:8000/v1/models -H "Authorization: Bearer sk-gw-..."
+curl -s localhost:9090/api/v1/targets | grep -o '"health":"[a-z]*"'   # "health":"up"
+open http://localhost:3000                                 # dashboard fills in after a few requests
+docker compose exec gateway id                             # uid=10001(gateway): not root
+```
+
+If a tag no longer resolves, bump it in `docker-compose.yml`; nothing depends on a specific minor
+version.
+
 ### Managing teams and keys
 
 ```bash
@@ -104,6 +126,62 @@ curl localhost:8000/admin/teams/<team_id>/spend -H "$A"
 Model aliases and their fallback chains are in [`config/routing.yaml`](config/routing.yaml). Prices
 are in `model_pricing`, seeded from [`config/pricing.yaml`](config/pricing.yaml) and refreshed every
 minute. A price update that would leave a routed model unpriced is rejected.
+
+## Benchmarks
+
+These numbers come from a real local run, not a projection. The setup was:
+- an Apple M2 (8 cores, 8 GB) running uvicorn, the gateway, Redis 8 and Postgres 15, all local;
+- the mock upstream from `scripts/mock_upstream.py`, adding 20 ms before the first byte and 2 ms
+  between stream chunks;
+- `scripts/loadtest.py` as the client, in closed loop with 5 client processes;
+- tiktoken counting and JSON logging on, so this is not a stripped-down configuration.
+
+Raw results are in [`benchmarks/2026-12-21/`](benchmarks/2026-12-21/).
+
+| Scenario | RPS | p50 | p95 | p99 | Notes |
+|---|---:|---:|---:|---:|---|
+| Mock upstream directly, c=10 | 344 | 29.2 ms | 32.6 ms | 34.4 ms | baseline, no gateway |
+| Gateway, 1 worker, c=10 | 341 | 28.8 ms | 34.2 ms | 37.0 ms | **overhead: p50 within noise, +1.6 ms p95, +2.5 ms p99** |
+| Gateway, 1 worker, c=50 | 681 | 71.8 ms | 87.1 ms | 101.9 ms | one process is CPU-bound (≈1.4 ms CPU per request) |
+| Gateway, 1 worker, c=50, 30% streaming | 483 | 60.2 ms | 222 ms | 246 ms | stream TTFT p50 65.7 / p95 79.0 / p99 102 ms |
+| Gateway, **4 workers**, c=100 | **1,460** | 68.2 ms | 90.2 ms | 111.2 ms | 2.1× one worker: shared state lives in Redis/Postgres, not the process |
+| OpenAI down, **breaker on** (default), c=50 | 667 | 73.7 ms | 82.2 ms | 104.0 ms | all served by Anthropic; **+1.9 ms p50** vs healthy |
+| OpenAI down, breaker disabled, c=50 | 125 | 394 ms | 601 ms | 656 ms | every request pays 3 attempts plus jittered backoff |
+
+The c=10 overhead rows are the median of 3 interleaved runs. c is the number of concurrent clients.
+
+**What the failover rows show.** With the breaker, an OpenAI outage cost 25 failed attempts across
+20,219 requests: 5 to open the breaker, plus one half-open probe every cooldown. The other 20,198
+skipped OpenAI with zero calls and went straight to Anthropic. Without the breaker, every request
+retried OpenAI 3 times, and throughput fell 5×.
+
+**Accounting reconciled exactly in every run.** After each run, `loadtest.py --reconcile` checked
+the books:
+- every admitted request has exactly one `request_logs` row (for example, 20,470 of 20,470);
+- the Redis daily budget counter equals Σ ⌈row cost⌉ in micro-USD (for example, 5,322,200 µUSD);
+- the Postgres daily rollup equals Σ row cost to the last decimal ($5.32220000);
+- no reservations are left in Redis.
+
+**A bottleneck the benchmark found and fixed.** One `httpx.AsyncClient` collapses past a few dozen
+concurrent requests in one event loop. At 50 concurrent requests it gave 200 RPS with a p50 of
+165 ms, while CPU stayed low: it was lock contention in the connection pool, not CPU. Spreading the
+same connections over several pooled clients gave 1,780 RPS at a p50 of 27 ms on the same
+micro-benchmark. Each provider now uses `GW_UPSTREAM_POOL_SHARDS` (default 8) clients round-robin,
+which took the gateway from 268 to 681 RPS at c=50 (p99 from 731 to 102 ms). For the same reason,
+`loadtest.py` spreads its own connections over several processes.
+
+Reproduce it (Redis, migrated Postgres, and a seeded team with high limits):
+
+```bash
+uvicorn --app-dir scripts mock_upstream:app --port 18081 --no-access-log &
+GW_OPENAI_API_KEY=mock GW_OPENAI_BASE_URL=http://127.0.0.1:18081/v1 \
+GW_ANTHROPIC_API_KEY=mock GW_ANTHROPIC_BASE_URL=http://127.0.0.1:18081 \
+  uvicorn gateway.main:app --port 8000 --no-access-log &           # add --workers 4 to scale
+python scripts/seed.py --team bench-1 --rpm 10000000 --tpm 2000000000 --daily-budget 99999999
+python scripts/loadtest.py --key sk-gw-... --concurrency 50 --duration 30 \
+  --reconcile --redis-url "$GW_REDIS_URL" --database-url "$GW_DATABASE_URL"
+curl -X POST localhost:18081/_control -d '{"openai": "503"}'      # simulate an outage
+```
 
 ## Observability
 
@@ -136,6 +214,7 @@ minute. A price update that would leave a routed model unpriced is rejected.
 ```bash
 make install          # uv sync
 make test-unit        # ~290 pure unit tests: no Docker, no network (fakeredis runs the real Lua)
+TEST_REDIS_URL=… TEST_DATABASE_URL=… make test    # + end-to-end suite (tests/integration/test_e2e.py)
 TEST_REDIS_URL=redis://localhost:6379/15 make test-lua             # Lua against real Redis
 TEST_DATABASE_URL=postgresql+asyncpg://…/throwaway make test-integration
 make lint             # ruff + mypy --strict
@@ -165,3 +244,5 @@ src/gateway/
   admits them untracked, and budget sync later catches up their spend from Postgres.
 - Prices in `config/pricing.yaml` are examples. Check them against the providers' pricing pages.
 - `/metrics` is unauthenticated unless `GW_METRICS_TOKEN` is set. Keep it on a private network.
+- `GW_LOG_PAYLOADS` is **reserved and not implemented**. Prompts and completions are never stored or
+  logged, whatever it is set to. Storing them would need a schema change and a retention/PII policy.

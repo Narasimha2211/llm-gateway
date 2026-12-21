@@ -10,6 +10,7 @@ import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI
 from redis.exceptions import RedisError
 from sqlalchemy.exc import SQLAlchemyError
@@ -58,7 +59,8 @@ async def _load_pricing(factory: async_sessionmaker[AsyncSession], settings: Set
     return PricingTable.from_yaml(settings.pricing_config_path)
 
 
-async def build_state(settings: Settings) -> AppState:
+async def build_state(settings: Settings, *, transport: httpx.AsyncBaseTransport | None = None) -> AppState:
+    """``transport`` replaces provider HTTP (end-to-end tests with fake upstreams)."""
     metrics = Metrics()
     redis = create_redis(settings)
     scripts = ScriptRegistry.from_package(on_reload=metrics.script_reloaded)
@@ -74,7 +76,7 @@ async def build_state(settings: Settings) -> AppState:
     if missing := pricing.missing(routing.targets()):
         raise RuntimeError(f"routing targets without pricing: {[f'{t.provider}/{t.model}' for t in missing]}")
 
-    registry = build_registry(settings)
+    registry = build_registry(settings, transport=transport)
     estimator = Estimator(
         load_counter(settings.tokenizer),
         pricing,

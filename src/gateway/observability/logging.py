@@ -66,6 +66,10 @@ def configure_logging(level: str = "INFO", *, json: bool = True) -> None:
         if lg.handlers:
             lg.handlers = []
             lg.propagate = True
+    # httpx/httpcore log every upstream call at INFO: noise, and measurable CPU at high RPS. The gateway's
+    # own "request completed" line already records provider, status and latency.
+    for name in ("httpx", "httpcore"):
+        logging.getLogger(name).setLevel(max(logging.WARNING, root.level))
     structlog.configure(
         processors=[*_processors(), structlog.stdlib.ProcessorFormatter.wrap_for_formatter],
         logger_factory=structlog.stdlib.LoggerFactory(),
