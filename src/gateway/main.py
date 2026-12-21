@@ -26,7 +26,11 @@ from gateway.db.repositories import DbKeyStore
 from gateway.db.session import create_engine, create_session_factory
 from gateway.limits.admission import AdmissionController
 from gateway.limits.estimator import Estimator
-from gateway.logging.audit_writer import NullAuditSink
+from gateway.logging.audit_writer import AuditWriter, PostgresAuditStore
+from gateway.maintenance import Maintenance, refresh_pricing, sync_budgets
+from gateway.observability.logging import configure_logging
+from gateway.observability.metrics import Metrics
+from gateway.observability.tracing import configure_tracing
 from gateway.providers.registry import build_registry
 from gateway.redis_client import ScriptRegistry, create_redis
 from gateway.routing.circuit_breaker import BreakerConfig, CircuitBreaker
@@ -38,10 +42,14 @@ from gateway.settings import Settings, get_settings
 log = logging.getLogger(__name__)
 
 
+async def _load_db_pricing(factory: async_sessionmaker[AsyncSession]) -> PricingTable:
+    async with factory() as session:
+        return await PricingTable.from_db(session)
+
+
 async def _load_pricing(factory: async_sessionmaker[AsyncSession], settings: Settings) -> PricingTable:
     try:
-        async with factory() as session:
-            table = await PricingTable.from_db(session)
+        table = await _load_db_pricing(factory)
         if len(table):
             return table
         log.warning("model_pricing table is empty; using %s", settings.pricing_config_path)
@@ -51,8 +59,9 @@ async def _load_pricing(factory: async_sessionmaker[AsyncSession], settings: Set
 
 
 async def build_state(settings: Settings) -> AppState:
+    metrics = Metrics()
     redis = create_redis(settings)
-    scripts = ScriptRegistry.from_package()
+    scripts = ScriptRegistry.from_package(on_reload=metrics.script_reloaded)
     try:
         await scripts.load_all(redis)
     except RedisError as exc:  # NOSCRIPT recovery covers it once Redis is back
@@ -72,7 +81,31 @@ async def build_state(settings: Settings) -> AppState:
         safety_factor=settings.estimate_safety_factor,
         default_max_completion_tokens=settings.default_max_completion_tokens,
     )
-    breaker = CircuitBreaker(redis, scripts, BreakerConfig.from_settings(settings))
+    breaker = CircuitBreaker(
+        redis, scripts, BreakerConfig.from_settings(settings), on_transition=metrics.circuit_transition
+    )
+    metrics.init_providers(registry)
+    audit = AuditWriter(
+        PostgresAuditStore(sessions),
+        metrics,
+        max_queue=settings.audit_queue_max,
+        batch_size=settings.audit_batch_size,
+        flush_interval_s=settings.audit_flush_interval_s,
+        shutdown_timeout_s=settings.audit_shutdown_timeout_s,
+    )
+
+    async def budgets() -> object:
+        return await sync_budgets(redis, scripts, sessions)
+
+    async def prices() -> object:
+        return await refresh_pricing(pricing, lambda: _load_db_pricing(sessions), routing)
+
+    # Redis may have lost spend while we were down: lift counters to Postgres totals before serving.
+    try:
+        await budgets()
+    except (RedisError, SQLAlchemyError, OSError) as exc:
+        log.warning("startup budget rehydration skipped: %s", exc)
+
     return AppState(
         settings=settings,
         redis=redis,
@@ -85,15 +118,32 @@ async def build_state(settings: Settings) -> AppState:
         ),
         breaker=breaker,
         router=Router(registry, breaker, RetryPolicy.from_settings(settings), estimator),
-        audit=NullAuditSink(),  # Phase 5: batched Postgres writer
+        audit=audit,
         provider_names=tuple(registry),
+        metrics=metrics,
+        audit_writer=audit,
+        maintenance=Maintenance(
+            {"pricing": (settings.pricing_refresh_s, prices), "budgets": (settings.budget_sync_s, budgets)}
+        ),
         registry=registry,
         engine=engine,
         session_factory=sessions,
     )
 
 
+def start_background(state: AppState) -> None:
+    if state.audit_writer is not None:
+        state.audit_writer.start()
+    if state.maintenance is not None:
+        state.maintenance.start()
+
+
 async def close_state(state: AppState) -> None:
+    """Order matters: stop new background work, then drain the audit queue while Postgres is up."""
+    if state.maintenance is not None:
+        await state.maintenance.stop()
+    if state.audit_writer is not None:
+        await state.audit_writer.stop()
     if state.registry is not None:
         await state.registry.aclose()
     await state.redis.aclose()
@@ -108,7 +158,11 @@ def create_app(settings: Settings | None = None, *, state: AppState | None = Non
             app.state.gateway = state
             yield
             return
-        built = await build_state(settings or get_settings())
+        cfg = settings or get_settings()
+        configure_logging(cfg.log_level, json=cfg.log_json)
+        configure_tracing(cfg)
+        built = await build_state(cfg)
+        start_background(built)
         app.state.gateway = built
         try:
             yield

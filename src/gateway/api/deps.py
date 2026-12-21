@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from fastapi import Depends, Request
 from redis.asyncio import Redis
@@ -15,7 +15,9 @@ from gateway.api.auth import CachedKeyStore
 from gateway.api.errors import GatewayError
 from gateway.limits.admission import AdmissionController
 from gateway.limits.estimator import Estimator
-from gateway.logging.audit_writer import AuditSink
+from gateway.logging.audit_writer import AuditSink, AuditWriter
+from gateway.maintenance import Maintenance
+from gateway.observability.metrics import Metrics
 from gateway.providers.registry import ProviderRegistry
 from gateway.routing.circuit_breaker import CircuitBreaker
 from gateway.routing.config import RoutingConfig
@@ -37,6 +39,9 @@ class AppState:
     router: Router
     audit: AuditSink
     provider_names: tuple[str, ...] = ()
+    metrics: Metrics = field(default_factory=Metrics)
+    audit_writer: AuditWriter | None = None
+    maintenance: Maintenance | None = None
     registry: ProviderRegistry | None = None
     engine: AsyncEngine | None = None
     session_factory: async_sessionmaker[AsyncSession] | None = None

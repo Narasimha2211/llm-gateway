@@ -8,16 +8,22 @@ Settlement invariant: once a reservation exists, every exit path settles it exac
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import time
 import uuid
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
+from typing import Any
 
 import anyio
 from fastapi import APIRouter, Depends, Request
 from fastapi.responses import JSONResponse, Response, StreamingResponse
+from opentelemetry import trace
+from opentelemetry.trace import Span, SpanKind
+from starlette.types import Receive, Scope, Send
 
 from gateway.accounting.pricing import PricingNotFoundError, usd_to_micro
 from gateway.accounting.stream_meter import MeteredUsage, StreamMeter
@@ -26,6 +32,9 @@ from gateway.api.errors import GatewayError, retry_after_header
 from gateway.api.sse import DONE, PING, chunk_dict, sse_data, with_keepalive
 from gateway.limits.admission import AdmissionDeniedError, AdmissionUnavailableError, Reservation
 from gateway.limits.estimator import Estimate
+from gateway.observability import tracing as tr
+from gateway.observability.logging import bind_request
+from gateway.observability.metrics import UNKNOWN_MODEL
 from gateway.providers.errors import ClientRequestError, ProviderError
 from gateway.routing.retry import Deadline
 from gateway.routing.router import AllTargetsFailedError, NoEligibleTargetError, RoutedStream, fallback_count
@@ -56,8 +65,51 @@ async def chat_completions(
         requested_model=body.model,
         is_stream=body.stream,
     )
-    ctx = _Ctx(state, team, body, record, started)
+    span, owns_span = _server_span(request)
+    tr.set_attrs(
+        span,
+        {
+            tr.OPERATION: "chat",
+            tr.REQUEST_MODEL: body.model,
+            "gateway.request_id": request_id,
+            "gateway.team": team.team_name,
+            "gateway.stream": body.stream,
+        },
+    )
+    ids = tr.trace_ids(span)
+    bind_request(request_id=request_id, team=team.team_name, **({"trace_id": ids[0]} if ids else {}))
+    ctx = _Ctx(state, team, body, record, started, span, owns_span)
+    with (
+        trace.use_span(span, end_on_exit=False, record_exception=False, set_status_on_exception=False)
+        if owns_span
+        else contextlib.nullcontext()
+    ):
+        try:
+            return await _handle(ctx)
+        except BaseException as exc:
+            if not ctx.finished:  # an unexpected error: still account for the request
+                record.status, record.http_status = "upstream_error", 500
+                record.error_message = repr(exc)[:500]
+                ctx.finish()
+            raise
 
+
+def _server_span(request: Request) -> tuple[Span, bool]:
+    """FastAPI's built-in telemetry already opens the HTTP SERVER span (continuing any incoming
+    ``traceparent``) and ends it after the last body byte, so streams are covered. Enrich that span;
+    open our own only when FastAPI's tracing is off."""
+    telemetry = request.scope.get("fastapi.telemetry")
+    span = getattr(telemetry, "span", None)
+    if isinstance(span, Span) and span.is_recording():
+        return span, False
+    own = tr.tracer().start_span(
+        "POST /v1/chat/completions", context=tr.extract_context(request.headers), kind=SpanKind.SERVER
+    )
+    return own, True
+
+
+async def _handle(ctx: _Ctx) -> Response:
+    state, team, body, request_id = ctx.state, ctx.team, ctx.body, ctx.record.request_id
     if not team.allows(body.model):
         raise ctx.fail(
             GatewayError(403, f"Model '{body.model}' is not allowed for this key.", code="model_not_allowed"),
@@ -71,14 +123,20 @@ async def chat_completions(
         )
 
     est = state.estimator.estimate(body, chain)
-    try:
-        resv = await state.admission.admit(team, request_id, est)
-    except AdmissionDeniedError as exc:
-        raise ctx.fail(_denied(exc), "budget_exceeded" if exc.is_budget else "rate_limited") from None
-    except AdmissionUnavailableError:
-        raise ctx.fail(
-            GatewayError(503, "rate limiter unavailable", type="server_error"), "upstream_error"
-        ) from None
+    with tr.tracer().start_as_current_span("admission") as adm:
+        adm.set_attribute("gateway.estimate.tokens", est.total_tokens)
+        adm.set_attribute("gateway.estimate.cost_micro_usd", est.cost_micro)
+        try:
+            resv = await state.admission.admit(team, request_id, est)
+        except AdmissionDeniedError as exc:
+            adm.set_attribute("gateway.admission.result", exc.reason)
+            raise ctx.fail(_denied(exc), "budget_exceeded" if exc.is_budget else "rate_limited") from None
+        except AdmissionUnavailableError:
+            adm.set_attribute("gateway.admission.result", "unavailable")
+            raise ctx.fail(
+                GatewayError(503, "rate limiter unavailable", type="server_error"), "upstream_error"
+            ) from None
+        adm.set_attribute("gateway.admission.result", "admitted" if resv.tracked else "admitted_untracked")
 
     deadline = Deadline(state.settings.request_deadline_s)
     if body.stream:
@@ -146,29 +204,85 @@ class _Ctx:
         body: ChatCompletionRequest,
         record: RequestRecord,
         started: float,
+        span: Span,
+        owns_span: bool = True,
     ) -> None:
         self.state = state
         self.team = team
         self.body = body
         self.record = record
         self.started = started
+        self.span = span
+        self.owns_span = owns_span
+        self.finished = False
 
     # ------------------------------------------------------------------------------------ helpers
     def fail(self, err: GatewayError, status: str) -> GatewayError:
-        self.record.status, self.record.http_status, self.record.error_message = (
-            status,
-            err.status,
-            err.message,
-        )
-        self._finish()
+        r = self.record
+        r.status, r.http_status, r.error_message, r.error_code = status, err.status, err.message, err.code
+        err.headers.setdefault("x-request-id", r.request_id)
+        self.finish()
         return err
 
-    def _finish(self) -> None:
-        self.record.latency_ms = int((time.monotonic() - self.started) * 1000)
+    def finish(self) -> None:
+        """Exactly once per request: audit record, metrics, root span, and the summary log line."""
+        if self.finished:
+            return
+        self.finished = True
+        r = self.record
+        r.latency_ms = int((time.monotonic() - self.started) * 1000)
         try:
-            self.state.audit.enqueue(self.record)
+            self.state.audit.enqueue(r)
         except Exception:  # the audit path must never break a request
             log.exception("audit enqueue failed")
+        model_label = r.requested_model if r.requested_model in self.state.routing.aliases else UNKNOWN_MODEL
+        try:
+            self.state.metrics.observe_request(r, team=self.team.team_name, model_label=model_label)
+        except Exception:
+            log.exception("metrics update failed")
+        self._end_span()
+        log.log(
+            logging.WARNING if r.http_status >= 500 or r.status == "partial_stream" else logging.INFO,
+            "request completed",
+            extra={
+                "model": r.requested_model,
+                "provider": r.served_provider,
+                "served_model": r.served_model,
+                "status": r.status,
+                "http_status": r.http_status,
+                "stream": r.is_stream,
+                "fallbacks": r.fallback_count,
+                "prompt_tokens": r.prompt_tokens,
+                "completion_tokens": r.completion_tokens,
+                "cost_usd": None if r.cost_usd is None else str(r.cost_usd),
+                "ttft_ms": r.ttft_ms,
+                "latency_ms": r.latency_ms,
+                "error": r.error_message,
+            },
+        )
+
+    def _end_span(self) -> None:
+        r, span = self.record, self.span
+        tr.set_attrs(
+            span,
+            {
+                tr.PROVIDER: r.served_provider,
+                tr.SYSTEM: r.served_provider,
+                tr.RESPONSE_MODEL: r.served_model,
+                tr.INPUT_TOKENS: r.prompt_tokens,
+                tr.OUTPUT_TOKENS: r.completion_tokens,
+                "http.response.status_code": r.http_status,
+                "gateway.status": r.status,
+                "gateway.fallbacks": r.fallback_count,
+                "gateway.usage_source": r.usage_source,
+                "gateway.cost_usd": None if r.cost_usd is None else str(r.cost_usd),  # string: no floats
+                "gateway.ttft_ms": r.ttft_ms,
+            },
+        )
+        if r.http_status >= 500 or r.status == "partial_stream":
+            tr.record_error(span, r.error_code or r.status, r.error_message or r.status)
+        if self.owns_span:
+            span.end()
 
     def _cost(self, target: Target, usage: MeteredUsage) -> Decimal:
         try:
@@ -180,7 +294,22 @@ class _Ctx:
     async def _settle(self, resv: Reservation, target: Target | None, usage: MeteredUsage | None) -> Decimal:
         cost = Decimal(0) if target is None or usage is None else self._cost(target, usage)
         tokens = 0 if usage is None else usage.total_tokens
-        await self.state.admission.settle(resv, actual_tokens=tokens, actual_cost_micro=usd_to_micro(cost))
+        # Explicit parent: on the streaming path this runs after the endpoint's span context is gone.
+        span = tr.tracer().start_span("settle", context=trace.set_span_in_context(self.span))
+        try:
+            settled = await self.state.admission.settle(
+                resv, actual_tokens=tokens, actual_cost_micro=usd_to_micro(cost)
+            )
+            tr.set_attrs(
+                span,
+                {
+                    "gateway.settle.tokens": tokens,
+                    "gateway.settle.cost_usd": str(cost),
+                    "gateway.settled": settled,
+                },
+            )
+        finally:
+            span.end()
         return cost
 
     def _apply_usage(self, target: Target, usage: MeteredUsage, cost: Decimal) -> None:
@@ -196,6 +325,8 @@ class _Ctx:
             "x-gateway-model": target.model,
             "x-gateway-fallbacks": str(fallbacks),
         }
+        if ids := tr.trace_ids(self.span):
+            h["x-trace-id"] = ids[0]
         if resv.rpm_remaining >= 0:
             h["x-ratelimit-remaining-requests"] = str(resv.rpm_remaining)
         if resv.tpm_remaining >= 0:
@@ -208,7 +339,7 @@ class _Ctx:
         if mapped is None:
             self.record.status, self.record.http_status = "upstream_error", 500
             self.record.error_message = repr(exc)[:500]
-            self._finish()
+            self.finish()
             return exc
         err, status = mapped
         if isinstance(exc, NoEligibleTargetError | AllTargetsFailedError):
@@ -238,7 +369,7 @@ class _Ctx:
         fallbacks = fallback_count(result.attempts, result.target)
         self.record.attempts, self.record.fallback_count = result.attempts, fallbacks
         self._apply_usage(result.target, usage, cost)
-        self._finish()
+        self.finish()
         return JSONResponse(
             completion.model_dump(mode="json"), headers=self._headers(resv, result.target, fallbacks)
         )
@@ -258,15 +389,26 @@ class _Ctx:
             "X-Accel-Buffering": "no",
         }
         meter = StreamMeter(self.state.estimator.counter, est.prompt_tokens, started_at=self.started)
-        return StreamingResponse(
-            self._sse(routed, resv, meter, fallbacks), media_type="text/event-stream", headers=headers
+        st = _StreamOutcome()
+
+        async def close() -> None:
+            await self._close_stream(routed, resv, meter, fallbacks, st)
+
+        return _GuardedStreamingResponse(
+            self._sse(routed, meter, st, close),
+            on_close=close,
+            media_type="text/event-stream",
+            headers=headers,
         )
 
     async def _sse(
-        self, routed: RoutedStream, resv: Reservation, meter: StreamMeter, fallbacks: int
+        self,
+        routed: RoutedStream,
+        meter: StreamMeter,
+        st: _StreamOutcome,
+        close: Callable[[], Awaitable[None]],
     ) -> AsyncIterator[str]:
         wants_usage = self.body.wants_usage_in_stream()
-        status, usage, error = "client_disconnect", None, None
         last: ChatCompletionChunk | None = None
         chunks = routed.chunks()
         try:
@@ -279,13 +421,14 @@ class _Ctx:
                 if chunk.is_usage_only and not wants_usage:
                     continue
                 yield sse_data(chunk_dict(chunk))
-            status, usage = "success", meter.final_usage()
+            st.status, st.usage = "success", meter.final_usage()
             yield DONE
         except ProviderError as err:
-            status, error = "partial_stream", err
-            usage = meter.delivered_usage(err.partial_usage)
+            st.status, st.error = "partial_stream", err
+            st.usage = meter.delivered_usage(err.partial_usage)
+            self.span.add_event("mid_stream_error", {"provider": err.provider, "error.type": err.kind})
             if wants_usage:
-                yield sse_data(self._usage_chunk(routed, last, usage))
+                yield sse_data(self._usage_chunk(routed, last, st.usage))
             yield sse_data(self._error_chunk(routed, last, err))
             yield DONE
         finally:
@@ -293,16 +436,26 @@ class _Ctx:
             # upstream, settle for what was delivered and write the audit record.
             with anyio.CancelScope(shield=True):
                 await chunks.aclose()
-                if usage is None:  # disconnect: bill only what the client received
-                    usage = meter.delivered_usage(None)
-                cost = await self._settle(resv, routed.target, usage)
-                r = self.record
-                r.status = status
-                r.http_status = 200
-                r.attempts, r.fallback_count, r.ttft_ms = routed.attempts, fallbacks, meter.ttft_ms
-                r.error_message = None if error is None else str(error)[:500]
-                self._apply_usage(routed.target, usage, cost)
-                self._finish()
+                await close()
+
+    async def _close_stream(
+        self, routed: RoutedStream, resv: Reservation, meter: StreamMeter, fallbacks: int, st: _StreamOutcome
+    ) -> None:
+        """Idempotent. Runs from the generator's ``finally`` or, if the body was never iterated (client
+        gone before the first byte), from the response wrapper: either way the request settles."""
+        if st.closed:
+            return
+        st.closed = True
+        await routed.aclose()
+        usage = st.usage if st.usage is not None else meter.delivered_usage(None)  # disconnect
+        cost = await self._settle(resv, routed.target, usage)
+        r = self.record
+        r.status = st.status
+        r.http_status = 200
+        r.attempts, r.fallback_count, r.ttft_ms = routed.attempts, fallbacks, meter.ttft_ms
+        r.error_message = None if st.error is None else str(st.error)[:500]
+        self._apply_usage(routed.target, usage, cost)
+        self.finish()
 
     def _base(self, routed: RoutedStream, last: ChatCompletionChunk | None) -> dict[str, object]:
         return {
@@ -335,3 +488,28 @@ class _Ctx:
                 "total_tokens": usage.total_tokens,
             },
         }
+
+
+@dataclass
+class _StreamOutcome:
+    status: str = "client_disconnect"  # until the stream reaches [DONE] or an upstream error
+    usage: MeteredUsage | None = None
+    error: ProviderError | None = None
+    closed: bool = False
+
+
+class _GuardedStreamingResponse(StreamingResponse):
+    """Runs ``on_close`` after the response, however it ended. Needed because an async generator that
+    was never started (client disconnected before the first chunk was pulled) never runs its
+    ``finally``, which would leave the reservation unsettled and the upstream stream open."""
+
+    def __init__(self, content: AsyncIterator[str], *, on_close: Callable[[], Awaitable[None]], **kw: Any):
+        super().__init__(content, **kw)
+        self._on_close = on_close
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            with anyio.CancelScope(shield=True):
+                await self._on_close()

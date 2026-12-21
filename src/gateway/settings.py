@@ -86,6 +86,11 @@ class Settings(BaseSettings):
     audit_batch_size: int = Field(default=200, ge=1)
     audit_flush_interval_s: float = Field(default=1.0, gt=0)
     log_payloads: bool = False
+    audit_shutdown_timeout_s: float = Field(default=10.0, gt=0)
+
+    # --- maintenance ---
+    pricing_refresh_s: float = Field(default=60.0, gt=0)
+    budget_sync_s: float = Field(default=300.0, gt=0)
 
     # --- config files ---
     routing_config_path: Path = Path("config/routing.yaml")
@@ -94,6 +99,8 @@ class Settings(BaseSettings):
     # --- observability ---
     otel_exporter_otlp_endpoint: str = ""
     otel_service_name: str = "llm-gateway"
+    log_json: bool = True
+    metrics_token: SecretStr = SecretStr("")  # empty = /metrics unauthenticated (private network)
 
     @model_validator(mode="after")
     def _check_consistency(self) -> Settings:

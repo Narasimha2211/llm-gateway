@@ -1,0 +1,110 @@
+# Local stack: gateway + Redis + Postgres + Prometheus + Grafana.
+#   cp .env.example .env   # set GW_ADMIN_TOKEN and provider keys
+#   docker compose up -d --build
+#   docker compose run --rm gateway python scripts/seed.py
+# Optional profiles: `--profile ollama` (local models), `--profile tracing` (Jaeger UI on :16686).
+
+name: llm-gateway
+
+x-gateway-env: &gateway-env
+  GW_ENV: prod
+  GW_DATABASE_URL: postgresql+asyncpg://gateway:gateway@postgres:5432/gateway
+  GW_REDIS_URL: redis://redis:6379/0
+  GW_ADMIN_TOKEN: ${GW_ADMIN_TOKEN:?set GW_ADMIN_TOKEN in .env}
+  GW_OLLAMA_BASE_URL: ${GW_OLLAMA_BASE_URL:-http://ollama:11434}
+  GW_OTEL_EXPORTER_OTLP_ENDPOINT: ${GW_OTEL_EXPORTER_OTLP_ENDPOINT:-}
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: gateway
+      POSTGRES_PASSWORD: gateway
+      POSTGRES_DB: gateway
+    volumes: [pgdata:/var/lib/postgresql/data]
+    ports: ["127.0.0.1:5432:5432"]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U gateway -d gateway"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  redis:
+    image: redis:8-alpine
+    # AOF keeps counters across restarts; if they're lost anyway, the gateway rehydrates budgets
+    # from Postgres (team_spend_daily). noeviction: never silently drop limit/budget keys.
+    command: ["redis-server", "--appendonly", "yes", "--maxmemory-policy", "noeviction"]
+    volumes: [redisdata:/data]
+    ports: ["127.0.0.1:6379:6379"]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  migrate:
+    build: .
+    image: llm-gateway:local
+    command: ["alembic", "upgrade", "head"]
+    environment: *gateway-env
+    env_file: {path: .env, required: false}
+    depends_on:
+      postgres: {condition: service_healthy}
+    restart: "no"
+
+  gateway:
+    image: llm-gateway:local
+    environment: *gateway-env
+    env_file: {path: .env, required: false}
+    ports: ["8000:8000"]
+    depends_on:
+      migrate: {condition: service_completed_successfully}
+      redis: {condition: service_healthy}
+    stop_grace_period: 40s  # > uvicorn graceful timeout + audit drain
+    restart: unless-stopped
+
+  prometheus:
+    image: prom/prometheus:v3.5.0
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=15d
+    volumes:
+      - ./observability/prometheus:/etc/prometheus:ro
+      - promdata:/prometheus
+    ports: ["127.0.0.1:9090:9090"]
+    depends_on: [gateway]
+
+  grafana:
+    image: grafana/grafana:12.1.0
+    environment:
+      GF_SECURITY_ADMIN_USER: admin
+      GF_SECURITY_ADMIN_PASSWORD: ${GRAFANA_ADMIN_PASSWORD:-admin}
+      GF_AUTH_ANONYMOUS_ENABLED: "true"
+      GF_AUTH_ANONYMOUS_ORG_ROLE: Viewer
+      GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH: /var/lib/grafana/dashboards/llm-gateway.json
+    volumes:
+      - ./observability/grafana/provisioning:/etc/grafana/provisioning:ro
+      - ./observability/grafana/dashboards:/var/lib/grafana/dashboards:ro
+      - grafanadata:/var/lib/grafana
+    ports: ["127.0.0.1:3000:3000"]
+    depends_on: [prometheus]
+
+  ollama:
+    image: ollama/ollama:latest
+    profiles: [ollama]
+    volumes: [ollama:/root/.ollama]
+    ports: ["127.0.0.1:11434:11434"]
+
+  jaeger:
+    image: jaegertracing/jaeger:2.9.0
+    profiles: [tracing]
+    ports:
+      - "127.0.0.1:16686:16686"  # UI
+      - "127.0.0.1:4318:4318"    # OTLP/HTTP (set GW_OTEL_EXPORTER_OTLP_ENDPOINT=http://jaeger:4318)
+
+volumes:
+  pgdata:
+  redisdata:
+  promdata:
+  grafanadata:
+  ollama:

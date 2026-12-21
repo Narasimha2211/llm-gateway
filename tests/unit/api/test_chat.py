@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 from decimal import Decimal
 from typing import Any
@@ -21,7 +22,7 @@ from gateway.schemas.internal import Target
 from gateway.schemas.openai import Usage
 from tests.fakes import Delay, completion, stream_script
 
-from .conftest import Gateway
+from .conftest import KEY, Gateway
 
 GPT4O = Target("openai", "gpt-4o")
 SONNET = Target("anthropic", "claude-sonnet-4-5")
@@ -373,3 +374,43 @@ async def test_concurrent_requests_each_reserve_and_bill(gw: Gateway) -> None:
     assert r1.status_code == r2.status_code == 200
     assert r1.headers["x-request-id"] != r2.headers["x-request-id"]
     assert await gw.spend() == 2 * micro(gw, GPT4O, 10, 1)
+
+
+async def test_stream_never_started_still_settles_and_closes_upstream(gw: Gateway) -> None:
+    """The client disconnects before the response starts, so Starlette never pulls from the body
+    generator and its ``finally`` never runs. The response wrapper must still settle and close."""
+    gw.providers["openai"].stream_scripts = [stream_script(["Hello", " world"])]
+    body = json.dumps({"model": "gpt-4o", "messages": [{"role": "user", "content": "hi"}], "stream": True})
+    scope = {
+        "type": "http",
+        "asgi": {"version": "3.0", "spec_version": "2.4"},
+        "http_version": "1.1",
+        "method": "POST",
+        "scheme": "http",
+        "path": "/v1/chat/completions",
+        "raw_path": b"/v1/chat/completions",
+        "query_string": b"",
+        "root_path": "",
+        "server": ("gw", 80),
+        "client": ("test", 1),
+        "headers": [(b"authorization", f"Bearer {KEY}".encode()), (b"content-type", b"application/json")],
+    }
+
+    async def receive() -> dict[str, Any]:
+        return {"type": "http.request", "body": body.encode(), "more_body": False}
+
+    async def send(message: dict[str, Any]) -> None:
+        raise OSError("client went away")  # uvicorn's behaviour for a closed socket (ASGI 2.4)
+
+    app = gw.client._transport.app  # type: ignore[attr-defined]
+    with contextlib.suppress(Exception):
+        await asyncio.wait_for(app(scope, receive, send), timeout=3)
+
+    assert gw.providers["openai"].closed_streams == 1
+    rec = gw.audit.records[-1]
+    assert (rec.status, rec.completion_tokens) == ("client_disconnect", 0)
+    est_prompt = rec.prompt_tokens
+    assert est_prompt is not None
+    # Billed the prompt only (the provider was already processing it), not the reserved estimate.
+    assert await gw.spend() == micro(gw, GPT4O, est_prompt, 0)
+    assert not await gw.redis.keys("*:resv:*") and not await gw.redis.keys("*reservation*")

@@ -1,0 +1,31 @@
+groups:
+  - name: llm-gateway
+    rules:
+      - alert: ProviderCircuitOpen
+        expr: max by (provider) (llm_circuit_state) == 2
+        for: 2m
+        labels: {severity: warning}
+        annotations:
+          summary: "Circuit breaker for {{ $labels.provider }} has been open for 2m; traffic is failing over"
+
+      - alert: HighUpstreamErrorRate
+        expr: |
+          sum(rate(llm_requests_total{status=~"upstream_error|partial_stream"}[5m]))
+            / clamp_min(sum(rate(llm_requests_total[5m])), 1e-9) > 0.05
+        for: 5m
+        labels: {severity: critical}
+        annotations:
+          summary: "More than 5% of requests are failing upstream"
+
+      - alert: FallbackRateHigh
+        expr: sum(rate(llm_fallbacks_total[10m])) / clamp_min(sum(rate(llm_requests_total{status="success"}[10m])), 1e-9) > 0.2
+        for: 10m
+        labels: {severity: warning}
+        annotations:
+          summary: "More than 20% of successful requests needed a fallback"
+
+      - alert: AuditRecordsDropped
+        expr: increase(llm_audit_dropped_total[10m]) > 0
+        labels: {severity: warning}
+        annotations:
+          summary: "Audit records dropped ({{ $labels.reason }}); spend history may be incomplete"

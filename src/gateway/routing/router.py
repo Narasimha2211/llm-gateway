@@ -23,10 +23,13 @@ import random
 import time
 from collections.abc import AsyncGenerator, AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass
-from typing import Protocol
+from typing import Any, Protocol
+
+from opentelemetry.trace import SpanKind
 
 from gateway.accounting.stream_meter import is_meaningful
 from gateway.limits.estimator import Estimate, Estimator
+from gateway.observability import tracing as tr
 from gateway.providers.base import ChatProvider
 from gateway.providers.errors import (
     ErrorClass,
@@ -186,7 +189,16 @@ class Router:
         async def call(provider: ChatProvider, target: Target) -> ChatCompletion:
             return await provider.complete(req, target.model)
 
-        completion, target, attempts = await self._run(req, chain, est, deadline, call)
+        def describe(c: ChatCompletion) -> dict[str, Any]:
+            return {
+                tr.RESPONSE_MODEL: c.model,
+                tr.RESPONSE_ID: c.id,
+                tr.INPUT_TOKENS: c.usage.prompt_tokens if c.usage else None,
+                tr.OUTPUT_TOKENS: c.usage.completion_tokens if c.usage else None,
+                tr.FINISH_REASONS: [ch.finish_reason for ch in c.choices if ch.finish_reason] or None,
+            }
+
+        completion, target, attempts = await self._run(req, chain, est, deadline, call, describe)
         return RouteResult(completion, target, attempts)
 
     async def open_stream(
@@ -213,7 +225,17 @@ class Router:
                 await _aclose(source)
                 raise
 
-        (source, buffered), target, attempts = await self._run(req, chain, est, deadline, call)
+        def describe(
+            v: tuple[AsyncIterator[ChatCompletionChunk], list[ChatCompletionChunk]],
+        ) -> dict[str, Any]:
+            first = v[1][0]
+            return {
+                tr.RESPONSE_MODEL: first.model,
+                tr.RESPONSE_ID: first.id,
+                "gateway.stream.committed": True,
+            }
+
+        (source, buffered), target, attempts = await self._run(req, chain, est, deadline, call, describe)
         return RoutedStream(source, buffered, target, attempts, self._breaker)
 
     async def _run[T](
@@ -223,6 +245,7 @@ class Router:
         est: Estimate,
         deadline: Deadline,
         call: Callable[[ChatProvider, Target], Awaitable[T]],
+        describe: Callable[[T], dict[str, Any]],
     ) -> tuple[T, Target, list[AttemptRecord]]:
         planned = self.plan(req, chain, est)
         if all(skip is not None for _, skip in planned):
@@ -254,8 +277,7 @@ class Router:
                     )
                 started = time.monotonic()
                 try:
-                    async with asyncio.timeout(deadline.remaining()):
-                        value = await call(provider, target)
+                    value = await self._traced(req, provider, target, attempt, deadline, call, describe)
                 except TimeoutError:
                     err = ProviderTimeoutError(target.provider, "request deadline exceeded")
                     attempts.append(self._record(target, attempt, started, err))
@@ -288,6 +310,53 @@ class Router:
                     return value, target, attempts
 
         raise AllTargetsFailedError(attempts, last_error, retry_after_s=reopen_hint)
+
+    @staticmethod
+    async def _traced[T](
+        req: ChatCompletionRequest,
+        provider: ChatProvider,
+        target: Target,
+        attempt: int,
+        deadline: Deadline,
+        call: Callable[[ChatProvider, Target], Awaitable[T]],
+        describe: Callable[[T], dict[str, Any]],
+    ) -> T:
+        """One provider attempt as a CLIENT span with GenAI semantic-convention attributes."""
+        with tr.tracer().start_as_current_span(
+            f"chat {target.model}",
+            kind=SpanKind.CLIENT,
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as span:
+            tr.set_attrs(
+                span,
+                {
+                    tr.OPERATION: "chat",
+                    tr.PROVIDER: target.provider,
+                    tr.SYSTEM: target.provider,
+                    tr.REQUEST_MODEL: target.model,
+                    tr.MAX_TOKENS: req.max_output_tokens(),
+                    tr.TEMPERATURE: req.temperature,
+                    tr.TOP_P: req.top_p,
+                    "gateway.retry_n": attempt,
+                },
+            )
+            try:
+                async with asyncio.timeout(deadline.remaining()):
+                    value = await call(provider, target)
+            except TimeoutError:
+                tr.record_error(span, "deadline_exceeded", "request deadline exceeded")
+                raise
+            except ProviderError as err:
+                if err.status_code is not None:
+                    span.set_attribute("http.response.status_code", err.status_code)
+                tr.record_error(span, err.kind, err.message)
+                raise
+            except BaseException as exc:  # cancellation (client gone) or a bug
+                tr.record_error(span, type(exc).__name__, "attempt aborted")
+                raise
+            tr.set_attrs(span, describe(value))
+            return value
 
     @staticmethod
     def _record(target: Target, attempt: int, started: float, err: ProviderError | None) -> AttemptRecord:

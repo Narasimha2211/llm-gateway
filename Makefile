@@ -1,7 +1,7 @@
 .DEFAULT_GOAL := help
 UV ?= uv
 
-.PHONY: help install lint fmt test test-unit test-lua test-integration migrate migrate-sql revision up down
+.PHONY: help install lint fmt test test-unit test-lua test-integration migrate migrate-sql revision up down seed logs run
 
 help:  ## Show targets
 	@grep -E '^[a-zA-Z_-]+:.*?## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*?## "}; {printf "  %-18s %s\n", $$1, $$2}'
@@ -39,8 +39,17 @@ migrate-sql:  ## Render migration SQL without a DB (offline mode)
 revision:  ## New migration: make revision m="message"
 	$(UV) run alembic revision -m "$(m)"
 
-up:  ## Start the stack (Phase 5)
+run:  ## Run the gateway locally (needs Redis + Postgres; see .env)
+	$(UV) run uvicorn gateway.main:app --reload --port 8000
+
+up:  ## Start the stack (gateway, redis, postgres, prometheus, grafana)
 	docker compose up -d --build
 
 down:  ## Stop the stack
 	docker compose down
+
+seed:  ## Seed pricing + demo team, print an API key (in the compose stack)
+	docker compose run --rm gateway python scripts/seed.py
+
+logs:  ## Follow gateway logs
+	docker compose logs -f gateway

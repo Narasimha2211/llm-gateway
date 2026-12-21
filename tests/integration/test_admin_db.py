@@ -5,16 +5,12 @@ Uses TEST_DATABASE_URL (a throwaway DB: migrated up and down) or a testcontainer
 
 from __future__ import annotations
 
-import os
-from collections.abc import AsyncIterator, Iterator
+from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
 import fakeredis
 import httpx
 import pytest
-from alembic import command
-from alembic.config import Config
 from redis.asyncio import Redis
 
 from gateway.api.auth import CachedKeyStore
@@ -27,23 +23,7 @@ from tests.unit.api.conftest import ADMIN, build_state
 
 pytestmark = pytest.mark.integration
 
-ROOT = Path(__file__).resolve().parents[2]
 H = {"Authorization": f"Bearer {ADMIN}"}
-
-
-@pytest.fixture(scope="module")
-def database_url() -> Iterator[str]:
-    url = os.environ.get("TEST_DATABASE_URL")
-    if not url:
-        pytest.skip("TEST_DATABASE_URL not set")
-    cfg = Config(str(ROOT / "alembic.ini"))
-    os.environ["GW_DATABASE_URL"] = url
-    command.upgrade(cfg, "head")
-    try:
-        yield url
-    finally:
-        command.downgrade(cfg, "base")
-        os.environ.pop("GW_DATABASE_URL", None)
 
 
 @pytest.fixture

@@ -70,6 +70,17 @@ class PricingTable:
     def __len__(self) -> int:
         return len(self._prices)
 
+    def items(self) -> list[tuple[Target, ModelPrice]]:
+        return list(self._prices.items())
+
+    def replace_with(self, other: PricingTable) -> bool:
+        """Adopt ``other``'s prices in place (one reference swap, so readers see old or new, never a
+        mix). Everything holding this table (estimator, routes) sees the change. Returns whether it
+        changed."""
+        changed = other._prices != self._prices
+        self._prices = dict(other._prices)
+        return changed
+
     def __contains__(self, target: object) -> bool:
         return target in self._prices
 

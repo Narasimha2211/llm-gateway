@@ -20,6 +20,7 @@ from gateway.limits.admission import AdmissionController
 from gateway.limits.estimator import Estimator
 from gateway.logging.audit_writer import MemoryAuditSink
 from gateway.main import create_app
+from gateway.observability.metrics import Metrics
 from gateway.redis_client import ScriptRegistry
 from gateway.routing.circuit_breaker import BreakerConfig, CircuitBreaker
 from gateway.routing.config import RoutingConfig
@@ -77,12 +78,16 @@ def build_state(
     **settings_kw: object,
 ) -> AppState:
     settings = Settings(_env_file=None, admin_token=SecretStr(ADMIN), sse_keepalive_s=5, **settings_kw)  # type: ignore[call-arg, arg-type]
-    scripts = ScriptRegistry.from_package()
+    metrics = Metrics()
+    scripts = ScriptRegistry.from_package(on_reload=metrics.script_reloaded)
     pricing = PricingTable.from_yaml(ROOT / "config/pricing.yaml")
     estimator = Estimator(
         HeuristicCounter(), pricing, safety_factor=Decimal("1.1"), default_max_completion_tokens=100
     )
-    breaker = CircuitBreaker(redis, scripts, BreakerConfig(failure_threshold=5))
+    breaker = CircuitBreaker(
+        redis, scripts, BreakerConfig(failure_threshold=5), on_transition=metrics.circuit_transition
+    )
+    metrics.init_providers(providers)
 
     async def sleep(s: float) -> None:
         sleeps.append(s)
@@ -99,6 +104,7 @@ def build_state(
         router=Router(providers, breaker, RetryPolicy(3, 0.01, 1.0), estimator, sleep=sleep),
         audit=audit,
         provider_names=tuple(providers),
+        metrics=metrics,
     )
 
 

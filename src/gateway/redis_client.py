@@ -25,7 +25,7 @@ log = logging.getLogger(__name__)
 ScriptArg = str | int
 ReloadHook = Callable[[str], None]
 
-SCRIPT_NAMES = ("admit", "settle", "cb_acquire", "cb_record")
+SCRIPT_NAMES = ("admit", "settle", "cb_acquire", "cb_record", "budget_sync")
 
 
 def create_redis(settings: Settings) -> Redis:
@@ -111,3 +111,7 @@ class ScriptRegistry:
     @property
     def cb_record(self) -> LuaScript:
         return self._scripts["cb_record"]
+
+    @property
+    def budget_sync(self) -> LuaScript:
+        return self._scripts["budget_sync"]

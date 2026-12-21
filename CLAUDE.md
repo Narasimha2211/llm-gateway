@@ -28,6 +28,15 @@ Python 3.12+, FastAPI, src layout (`src/gateway`). Design doc: README.md (archit
 - Streams commit on the first chunk with real output (not the role preamble); failures before that fail
   over transparently, and pre-commit failures are real HTTP errors, never a 200 stream.
 - Redis client fails fast (1 retry). Never restore redis-py's default 10-retry policy on the request path.
+- Streaming responses go through `_GuardedStreamingResponse`: cleanup must also run when the body
+  generator was never started (client gone before the first byte), or the reservation leaks.
+- Budget rehydration (`budget_sync.lua`) only ever *raises* Redis counters to Postgres totals (max
+  semantics), so it's safe on every replica at any time. `team_spend_daily` is the durable source.
+- The audit writer commits each batch in one transaction (logs + spend upsert + `last_used_at`), so
+  retries can't double-count spend.
+- Tracing: FastAPI's built-in telemetry owns the HTTP SERVER span; enrich it, don't create a second one.
+  Money in span attributes and logs is a string; the Prometheus cost counter is the only float.
+- Dashboards/alerts may only query metrics the gateway exports (`tests/unit/observability/test_dashboards.py`).
 
 ## Commands
 - `make install` — `uv sync` (creates `.venv`)

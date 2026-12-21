@@ -108,3 +108,4 @@ class RequestRecord:
     ttft_ms: int | None = None
     latency_ms: int | None = None
     error_message: str | None = None
+    error_code: str | None = None  # gateway error code (metrics label); not persisted
