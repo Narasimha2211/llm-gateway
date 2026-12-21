@@ -52,6 +52,7 @@ class Settings(BaseSettings):
     # --- timeouts (seconds) ---
     connect_timeout_s: float = Field(default=5.0, gt=0)
     ttft_timeout_s: float = Field(default=30.0, gt=0)
+    ollama_ttft_timeout_s: float = Field(default=120.0, gt=0)  # local model cold start
     stream_idle_timeout_s: float = Field(default=60.0, gt=0)
     request_deadline_s: float = Field(default=120.0, gt=0)
 
