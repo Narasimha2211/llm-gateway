@@ -6,6 +6,7 @@ from decimal import Decimal
 from enum import StrEnum
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -74,6 +75,11 @@ class Settings(BaseSettings):
     estimate_safety_factor: Decimal = Field(default=Decimal("1.1"), ge=Decimal("1"))
     default_max_completion_tokens: int = Field(default=1024, ge=1)
     reservation_ttl_s: int = Field(default=600, ge=1)
+    # tiktoken (accurate; needs its encoding cached/baked) | heuristic (~4 bytes/token, no deps)
+    tokenizer: Literal["tiktoken", "heuristic"] = "tiktoken"
+
+    # --- streaming ---
+    sse_keepalive_s: float = Field(default=15.0, gt=0)
 
     # --- audit writer ---
     audit_queue_max: int = Field(default=10_000, ge=1)

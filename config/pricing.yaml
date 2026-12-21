@@ -1,0 +1,11 @@
+# USD per 1M tokens. Seed data for the model_pricing table and the fallback when it is empty.
+# Prices are QUOTED STRINGS so they parse as exact Decimals (no binary floats on the money path).
+# Verify against the providers' current pricing pages before relying on cost numbers.
+models:
+  - {provider: openai, model: gpt-4o, input_per_mtok_usd: "2.50", output_per_mtok_usd: "10.00", context_window: 128000}
+  - {provider: openai, model: gpt-4o-mini, input_per_mtok_usd: "0.15", output_per_mtok_usd: "0.60", context_window: 128000}
+  - {provider: anthropic, model: claude-sonnet-4-5, input_per_mtok_usd: "3.00", output_per_mtok_usd: "15.00", context_window: 200000}
+  - {provider: anthropic, model: claude-haiku-4-5, input_per_mtok_usd: "1.00", output_per_mtok_usd: "5.00", context_window: 200000}
+  # Local models: no marginal API cost (still metered for TPM limits).
+  - {provider: ollama, model: "llama3.1:8b", input_per_mtok_usd: "0", output_per_mtok_usd: "0", context_window: 131072}
+  - {provider: ollama, model: "llama3.2:3b", input_per_mtok_usd: "0", output_per_mtok_usd: "0", context_window: 131072}

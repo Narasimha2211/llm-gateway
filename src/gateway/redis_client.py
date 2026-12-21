@@ -14,6 +14,8 @@ from importlib import resources
 from typing import Any
 
 from redis.asyncio import Redis
+from redis.asyncio.retry import Retry
+from redis.backoff import ExponentialWithJitterBackoff
 from redis.exceptions import NoScriptError
 
 from gateway.settings import Settings
@@ -27,13 +29,17 @@ SCRIPT_NAMES = ("admit", "settle", "cb_acquire", "cb_record")
 
 
 def create_redis(settings: Settings) -> Redis:
+    # redis-py's default policy retries 10x with backoff (~4s per command against a dead server). On the
+    # request path that turns a Redis outage into multi-second stalls on every request, so fail fast and
+    # let FailMode decide.
     return Redis.from_url(
         settings.redis_url,
         decode_responses=True,
         max_connections=settings.redis_max_connections,
         health_check_interval=30,
-        socket_connect_timeout=2,
-        socket_timeout=2,
+        socket_connect_timeout=1,
+        socket_timeout=1,
+        retry=Retry(ExponentialWithJitterBackoff(base=0.01, cap=0.1), retries=1),
     )
 
 

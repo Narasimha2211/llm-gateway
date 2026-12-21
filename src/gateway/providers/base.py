@@ -21,7 +21,7 @@ import time
 import uuid
 from collections.abc import AsyncIterator
 from dataclasses import dataclass
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Protocol
 
 import httpx
 
@@ -104,6 +104,19 @@ class ChunkFactory:
         return ChatCompletionChunk(
             id=self.id, created=self.created, model=self.model, choices=[], usage=usage
         )
+
+
+class ChatProvider(Protocol):
+    """What the router needs from a provider (``Provider`` satisfies it; tests use fakes)."""
+
+    @property
+    def name(self) -> str: ...
+
+    def unsupported_features(self, req: ChatCompletionRequest) -> list[str]: ...
+
+    async def complete(self, req: ChatCompletionRequest, model: str) -> ChatCompletion: ...
+
+    def stream(self, req: ChatCompletionRequest, model: str) -> AsyncIterator[ChatCompletionChunk]: ...
 
 
 class Provider(abc.ABC):

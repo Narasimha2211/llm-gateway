@@ -21,6 +21,13 @@ Python 3.12+, FastAPI, src layout (`src/gateway`). Design doc: README.md (archit
 - Retries: exponential backoff with full jitter, deadline-bounded; never retry client 4xx.
 - Secrets: API keys stored as SHA-256 hashes only; compare secrets with `hmac.compare_digest`; never log raw keys.
 - Prometheus labels must be bounded (provider, model alias, team). Never request_id/api key/user.
+- **Settlement invariant** (`api/routes_chat.py`): once admitted, every exit path settles exactly once:
+  success → actual usage at the *served* provider's price; failure before output → 0 (refund);
+  mid-stream crash / disconnect → prompt + delivered completion tokens only. Settle runs shielded.
+- Reservation/request ids are always server-generated (a client-chosen id could replay admit's idempotency).
+- Streams commit on the first chunk with real output (not the role preamble); failures before that fail
+  over transparently, and pre-commit failures are real HTTP errors, never a 200 stream.
+- Redis client fails fast (1 retry). Never restore redis-py's default 10-retry policy on the request path.
 
 ## Commands
 - `make install` — `uv sync` (creates `.venv`)

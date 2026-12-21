@@ -1,0 +1,21 @@
+# Model aliases clients send in `model`, each mapped to an ordered fallback chain.
+# A request is tried on the first eligible target; on failure the router retries/falls back in order.
+# Every target must have a row in config/pricing.yaml (or the model_pricing table): startup fails otherwise.
+aliases:
+  gpt-4o:
+    - {provider: openai, model: gpt-4o}
+    - {provider: anthropic, model: claude-sonnet-4-5}
+    - {provider: ollama, model: "llama3.1:8b"}
+
+  gpt-4o-mini:
+    - {provider: openai, model: gpt-4o-mini}
+    - {provider: anthropic, model: claude-haiku-4-5}
+    - {provider: ollama, model: "llama3.2:3b"}
+
+  claude-sonnet:
+    - {provider: anthropic, model: claude-sonnet-4-5}
+    - {provider: openai, model: gpt-4o}
+    - {provider: ollama, model: "llama3.1:8b"}
+
+  local:
+    - {provider: ollama, model: "llama3.1:8b"}
