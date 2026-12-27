@@ -1,5 +1,7 @@
 # LLM Gateway
 
+[![ci](https://github.com/Narasimha2211/llm-gateway/actions/workflows/ci.yml/badge.svg)](https://github.com/Narasimha2211/llm-gateway/actions/workflows/ci.yml)
+
 An OpenAI-compatible gateway (`POST /v1/chat/completions`, JSON and SSE) that sits in front of
 **OpenAI → Anthropic → Ollama**. It gives every team a virtual API key with RPM/TPM limits and
 daily/monthly dollar budgets, and fails over between providers behind shared circuit breakers. Every
@@ -222,6 +224,11 @@ make lint             # ruff + mypy --strict
 
 `TEST_*` URLs must point at throwaway instances, because the tests flush and migrate them.
 Without them, tests use testcontainers if Docker is available, and are skipped otherwise.
+
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs lint, the unit tests on Python 3.12
+and 3.13, and every integration test against real Redis 8 and Postgres 17 service containers, the
+same versions as `docker-compose.yml`. A skipped integration test fails the build, so a missing
+service can't produce a green run that tested nothing.
 
 ```
 src/gateway/
