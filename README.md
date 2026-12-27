@@ -253,3 +253,7 @@ src/gateway/
 - `/metrics` is unauthenticated unless `GW_METRICS_TOKEN` is set. Keep it on a private network.
 - `GW_LOG_PAYLOADS` is **reserved and not implemented**. Prompts and completions are never stored or
   logged, whatever it is set to. Storing them would need a schema change and a retention/PII policy.
+
+## License
+
+[MIT](LICENSE)
