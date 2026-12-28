@@ -47,7 +47,7 @@ services:
     image: llm-gateway:local
     command: ["alembic", "upgrade", "head"]
     environment: *gateway-env
-    env_file: {path: .env, required: false}
+    env_file: [{path: .env, required: false}]
     depends_on:
       postgres: {condition: service_healthy}
     restart: "no"
@@ -55,7 +55,7 @@ services:
   gateway:
     image: llm-gateway:local
     environment: *gateway-env
-    env_file: {path: .env, required: false}
+    env_file: [{path: .env, required: false}]
     ports: ["8000:8000"]
     depends_on:
       migrate: {condition: service_completed_successfully}
