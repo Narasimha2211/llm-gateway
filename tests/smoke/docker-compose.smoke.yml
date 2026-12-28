@@ -1,0 +1,22 @@
+# Overlay for the Docker smoke test (tests/smoke/run.sh): points the gateway's OpenAI provider at a
+# fake upstream so a real chat request can go through the built image without any API key.
+#   docker compose -f docker-compose.yml -f tests/smoke/docker-compose.smoke.yml up -d --build gateway
+# Paths are relative to the repo root (the first compose file's directory).
+
+services:
+  fake-openai:
+    image: python:3.13-slim
+    command: ["python", "/fake_openai.py"]
+    volumes: ["./tests/smoke/fake_openai.py:/fake_openai.py:ro"]
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+
+  gateway:
+    environment:
+      GW_OPENAI_API_KEY: sk-fake
+      GW_OPENAI_BASE_URL: http://fake-openai:8080/v1
+    depends_on:
+      fake-openai: {condition: service_healthy}

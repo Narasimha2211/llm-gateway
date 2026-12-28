@@ -79,3 +79,16 @@ jobs:
             echo "::error::integration tests were skipped; a service is missing"
             exit 1
           fi
+
+  docker:
+    # Builds the production image and runs the compose stack end to end: migrations, seed, health,
+    # auth, JSON + streamed chat through the real OpenAI adapter (to a fake upstream), exact billing,
+    # metrics and the Postgres audit log. See tests/smoke/run.sh.
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          enable-cache: true
+      - run: uv sync --locked
+      - run: tests/smoke/run.sh
