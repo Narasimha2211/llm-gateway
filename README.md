@@ -228,7 +228,10 @@ Without them, tests use testcontainers if Docker is available, and are skipped o
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs lint, the unit tests on Python 3.12
 and 3.13, and every integration test against real Redis 8 and Postgres 17 service containers, the
 same versions as `docker-compose.yml`. A skipped integration test fails the build, so a missing
-service can't produce a green run that tested nothing.
+service can't produce a green run that tested nothing. A `docker` job builds the production image and runs
+the compose stack end to end with a fake OpenAI upstream ([`tests/smoke/run.sh`](tests/smoke/run.sh)):
+migrations, seeding, health checks, auth, JSON and streamed chat, exact billing ($0.00018 for two
+requests), `/metrics`, and the audit rows in Postgres. Run it locally with `tests/smoke/run.sh`.
 
 ```
 src/gateway/
